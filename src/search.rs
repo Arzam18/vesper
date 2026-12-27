@@ -689,7 +689,7 @@ impl Default for SearchParams {
             probcut_sf: 0,
             qs_queen: 0,
             premake_prune: 0,
-            tm_v2: 1,
+            tm_v2: 2,
             cap_lmr_hist: 1,
             hist_futility: 1,
             hist_v2: 1,
@@ -876,6 +876,8 @@ pub struct Searcher {
     /// Best fully-searched root move of the current (possibly unfinished)
     /// iteration; salvaged when a stop interrupts iterative deepening.
     root_partial_best: Move,
+    /// Previous search score from our last move in this game (for Stockfish falling-eval TM).
+    last_game_score: i32,
     /// Last completed iteration result (used for Lazy SMP best-thread voting).
     best_move: Move,
     best_score: i32,
@@ -942,6 +944,7 @@ impl Searcher {
             helpers: Vec::new(),
             root_nodes: Box::new([0; 4096]),
             root_partial_best: Move::NULL,
+            last_game_score: INF,
             best_move: Move::NULL,
             best_score: -INF,
             best_pv: Vec::new(),
@@ -1007,6 +1010,7 @@ impl Searcher {
             helpers: Vec::new(),
             root_nodes: Box::new([0; 4096]),
             root_partial_best: Move::NULL,
+            last_game_score: INF,
             best_move: Move::NULL,
             best_score: -INF,
             best_pv: Vec::new(),
@@ -1051,6 +1055,7 @@ impl Searcher {
         self.cont_corr = Box::new([[[0; 64]; 6]; 2]);
         self.cont2_corr = Box::new([[[0; 64]; 6]; 2]);
         self.killers = [[Move::NULL; 2]; MAX_PLY];
+        self.last_game_score = INF;
         self.params.fill_lmr_table(&mut self.lmr_table);
         self.finny.clear();
         self.screlu_finny.clear();
@@ -1108,6 +1113,7 @@ impl Searcher {
         self.cutoff_cnt = [0; MAX_PLY];
         self.net = eval::snapshot();
         self.killers = [[Move::NULL; 2]; MAX_PLY];
+        self.last_game_score = INF;
         self.params.fill_lmr_table(&mut self.lmr_table);
         for i in 0..MAX_PLY {
             self.pv_len[i] = i;
@@ -1145,7 +1151,31 @@ impl Searcher {
             let ply = (pos.fullmove.saturating_sub(1) as i32) * 2
                 + if pos.stm == Color::Black { 1 } else { 0 };
             let (mut soft, mut hard);
-            if self.params.tm_v2 != 0 {
+            if self.params.tm_v2 >= 2 {
+                // Stockfish-grade pacing (tm_v3): save time early in the opening,
+                // never choke increment in endgames/high-inc TCs, and allow deep
+                // hard-cap recovery on tactical drops.
+                let mtg = limits.movestogo.unwrap_or(0) as f64;
+                let remaining = if mtg > 0.0 {
+                    mtg.clamp(1.0, 50.0)
+                } else {
+                    (56.0 - (ply as f64) * 0.45).clamp(16.0, 56.0)
+                };
+                if inc > 0.0 {
+                    let base = avail / remaining + inc * 0.80;
+                    soft = base.min(avail * 0.45).max(1.0);
+                    hard = (soft * 3.5).min(avail * 0.72).max(soft);
+                } else {
+                    let base = avail / remaining;
+                    soft = base.min(avail * 0.08).max(1.0);
+                    hard = (soft * 3.0).min(avail * 0.30).max(soft);
+                }
+                if inc == 0.0 && avail < 1500.0 {
+                    let panic = (avail * 0.04).max(1.0);
+                    soft = soft.min(panic);
+                    hard = hard.min((panic * 2.0).max(1.0));
+                }
+            } else if self.params.tm_v2 != 0 {
                 // SF-style pacing: optimum ~ avail/50 capped at 8% of the
                 // clock (plus 80% of increment); maximum ~3x optimum capped
                 // at 30%. The old scheme allowed soft ~6.8s on a 300s clock
@@ -3095,6 +3125,7 @@ impl Searcher {
         let mut best_score = -INF;
         let mut prev_iter_score = 0;
         let mut stable_iters: i32 = 0;
+        let mut tot_best_changes: f64 = 0.0;
         self.root_partial_best = Move::NULL;
 
         // Count legal root moves once (for single-legal fast exit and MultiPV cap).
@@ -3198,8 +3229,14 @@ impl Searcher {
             self.best_move = best;
             self.best_score = best_score;
             self.best_pv = pv.clone();
-            if depth > 1 && best == prev_best {
-                stable_iters += 1;
+            if depth > 1 {
+                tot_best_changes *= 0.5;
+                if best == prev_best {
+                    stable_iters += 1;
+                } else {
+                    stable_iters = 0;
+                    tot_best_changes += 1.0;
+                }
             } else {
                 stable_iters = 0;
             }
@@ -3240,33 +3277,58 @@ impl Searcher {
                 if let Some(soft) = self.soft {
                     let elapsed_ms = self.start.elapsed().as_millis();
                     if self.time_managed {
-                        let mut scale = 1.0_f64;
-                        if depth >= 5 {
-                            if stable_iters >= 6 {
-                                scale *= 0.72;
-                            } else if stable_iters >= 4 {
-                                scale *= 0.85;
-                            } else if stable_iters == 0 && depth >= 6 {
-                                scale *= 1.35;
-                            }
-                            let best_idx = ((best.from() as usize) << 6) | (best.to() as usize);
-                            let best_nodes = self.root_nodes[best_idx];
-                            let frac = (best_nodes as f64 / self.nodes.max(1) as f64).clamp(0.0, 1.0);
-                            let node_tm = ((1.52 - frac) * 1.15).clamp(0.55, 1.50);
-                            scale *= node_tm;
+                        if self.params.tm_v2 >= 2 {
+                            let mut scale = 1.0_f64;
+                            if depth >= 5 {
+                                let best_idx = ((best.from() as usize) << 6) | (best.to() as usize);
+                                let best_nodes = self.root_nodes[best_idx];
+                                let frac = (best_nodes as f64 / self.nodes.max(1) as f64).clamp(0.0, 1.0);
+                                let node_tm = ((1.52 - frac) * 1.15).clamp(0.55, 1.50);
 
-                            let drop = prev_iter_score - score;
-                            if drop > 25 {
-                                scale *= 1.0 + (drop.min(150) as f64) / 200.0;
-                            } else if drop < -25 {
-                                scale *= 0.92;
+                                let instability = (0.78 + 1.35 * tot_best_changes).clamp(0.70, 2.20);
+
+                                let mut drop_term = 0.008 * ((prev_iter_score - score) as f64);
+                                if self.last_game_score != INF {
+                                    drop_term += 0.012 * ((self.last_game_score - score) as f64);
+                                }
+                                let falling = (1.0 + drop_term).clamp(0.57, 1.70);
+
+                                scale = (node_tm * instability * falling).clamp(0.40, 2.60);
                             }
-                            scale = scale.clamp(0.45, 2.00);
-                        }
-                        let hard_ms = self.hard.map_or(u128::MAX, |h| h.as_millis());
-                        let adj_soft_ms = (((soft.as_millis() as f64) * scale) as u128).min(hard_ms);
-                        if elapsed_ms * 100 >= adj_soft_ms * 85 {
-                            break;
+                            let hard_ms = self.hard.map_or(u128::MAX, |h| h.as_millis());
+                            let adj_soft_ms = (((soft.as_millis() as f64) * scale) as u128).min(hard_ms);
+                            if elapsed_ms >= adj_soft_ms {
+                                break;
+                            }
+                        } else {
+                            let mut scale = 1.0_f64;
+                            if depth >= 5 {
+                                if stable_iters >= 6 {
+                                    scale *= 0.72;
+                                } else if stable_iters >= 4 {
+                                    scale *= 0.85;
+                                } else if stable_iters == 0 && depth >= 6 {
+                                    scale *= 1.35;
+                                }
+                                let best_idx = ((best.from() as usize) << 6) | (best.to() as usize);
+                                let best_nodes = self.root_nodes[best_idx];
+                                let frac = (best_nodes as f64 / self.nodes.max(1) as f64).clamp(0.0, 1.0);
+                                let node_tm = ((1.52 - frac) * 1.15).clamp(0.55, 1.50);
+                                scale *= node_tm;
+
+                                let drop = prev_iter_score - score;
+                                if drop > 25 {
+                                    scale *= 1.0 + (drop.min(150) as f64) / 200.0;
+                                } else if drop < -25 {
+                                    scale *= 0.92;
+                                }
+                                scale = scale.clamp(0.45, 2.00);
+                            }
+                            let hard_ms = self.hard.map_or(u128::MAX, |h| h.as_millis());
+                            let adj_soft_ms = (((soft.as_millis() as f64) * scale) as u128).min(hard_ms);
+                            if elapsed_ms * 100 >= adj_soft_ms * 85 {
+                                break;
+                            }
                         }
                     } else if elapsed_ms >= soft.as_millis() {
                         break;
@@ -3309,6 +3371,9 @@ impl Searcher {
             }
         }
 
+        if self.time_managed && best_score.abs() < MATE_IN_MAX {
+            self.last_game_score = best_score;
+        }
         (best, best_score)
     }
 }

@@ -48,20 +48,43 @@ def make_engine(path, params, hash_mb, label, net=NET):
     return eng
 
 
-def play_game(a_eng, b_eng, start_fen, a_is_white, nodes, max_plies, movetime=0):
+def play_game(a_eng, b_eng, start_fen, a_is_white, nodes, max_plies, movetime=0, tc=None):
+    for e in (a_eng, b_eng):
+        e.send("ucinewgame")
+        e.send("isready")
     board = chess.Board(start_fen)
     moves = []
     white_eng = a_eng if a_is_white else b_eng
     black_eng = b_eng if a_is_white else a_eng
-    go_cmd = f"go movetime {movetime}" if movetime > 0 else f"go nodes {nodes}"
+    if tc is not None:
+        base_ms, inc_ms = tc
+        rem = {chess.WHITE: float(base_ms), chess.BLACK: float(base_ms)}
+    else:
+        rem = None
     while not board.is_game_over(claim_draw=False) and len(moves) < max_plies:
-        eng = white_eng if board.turn == chess.WHITE else black_eng
+        turn = board.turn
+        eng = white_eng if turn == chess.WHITE else black_eng
         pos = f"position fen {start_fen}"
         if moves:
             pos += " moves " + " ".join(moves)
         eng.send(pos)
-        eng.send(go_cmd)
-        bm = eng.wait_bestmove()
+        if rem is not None:
+            wt = max(1, int(rem[chess.WHITE]))
+            bt = max(1, int(rem[chess.BLACK]))
+            t0 = time.monotonic()
+            eng.send(f"go wtime {wt} btime {bt} winc {inc_ms} binc {inc_ms}")
+            bm = eng.wait_bestmove()
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            rem[turn] -= elapsed_ms
+            if rem[turn] < -50.0:
+                # Side on move flagged!
+                a_flagged = (turn == chess.WHITE) == a_is_white
+                return 0.0 if a_flagged else 1.0
+            rem[turn] += inc_ms
+        else:
+            go_cmd = f"go movetime {movetime}" if movetime > 0 else f"go nodes {nodes}"
+            eng.send(go_cmd)
+            bm = eng.wait_bestmove()
         if bm is None or bm == "0000":
             raise RuntimeError(f"no bestmove from {eng.name} at {board.fen()}")
         mv = chess.Move.from_uci(bm)
@@ -82,8 +105,8 @@ def worker(job):
     pairs, games = [], []
     try:
         for fen in starts:
-            s1 = play_game(a_eng, b_eng, fen, True, cfg["nodes"], cfg["max_plies"], cfg["movetime"])
-            s2 = play_game(a_eng, b_eng, fen, False, cfg["nodes"], cfg["max_plies"], cfg["movetime"])
+            s1 = play_game(a_eng, b_eng, fen, True, cfg["nodes"], cfg["max_plies"], cfg["movetime"], cfg["tc"])
+            s2 = play_game(a_eng, b_eng, fen, False, cfg["nodes"], cfg["max_plies"], cfg["movetime"], cfg["tc"])
             games.append(s1)
             games.append(s2)
             pairs.append(s1 + s2)
@@ -123,6 +146,7 @@ def main():
     ap.add_argument("--round-pairs", type=int, default=250)
     ap.add_argument("--nodes", type=int, default=25000)
     ap.add_argument("--movetime", type=int, default=0, help="if >0, use go movetime MS instead of fixed nodes")
+    ap.add_argument("--tc", default="", help="real clock TC in seconds as BASE+INC (e.g. 4+0.04)")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--hash", type=int, default=64)
     ap.add_argument("--max-plies", type=int, default=300)
@@ -140,6 +164,10 @@ def main():
     rng = random.Random(args.seed)
     rng.shuffle(starts)
     starts = starts[: args.pairs]
+    tc = None
+    if args.tc:
+        b_s, i_s = args.tc.split("+")
+        tc = (int(round(float(b_s) * 1000)), int(round(float(i_s) * 1000)))
     cfg = {
         "a_engine": args.a_engine,
         "b_engine": args.b_engine,
@@ -149,6 +177,7 @@ def main():
         "hash": args.hash,
         "nodes": args.nodes,
         "movetime": args.movetime,
+        "tc": tc,
         "max_plies": args.max_plies,
     }
     upper = math.log((1 - args.beta) / args.alpha)
