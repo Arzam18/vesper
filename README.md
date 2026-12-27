@@ -137,6 +137,10 @@ cargo test --release
 | `ScreluScale` | spin | `160` | Output centipawn scale (`100..600`) |
 | `UCI_Chess960` | check | `false` | Fischer Random Chess (X-FEN / Shredder-FEN, king-to-rook castling) |
 | `UCI_ShowWDL` | check | `false` | Emit calibrated material-aware `wdl W D L` in `info` lines |
+| `SyzygyPath` | string | `<empty>` | Path(s) to Syzygy `.rtbw`/`.rtbz` endgame tablebases (`:` / `;` separated) |
+| `SyzygyProbeDepth` | spin | `1` | Minimum search depth to probe Syzygy WDL tables (`1..100`) |
+| `SyzygyProbeLimit` | spin | `7` | Maximum piece count for Syzygy probing (`0..7`) |
+| `Syzygy50MoveRule` | check | `true` | Respect 50-move draw rule for cursed wins / blessed losses |
 | `SearchParams` | string | `<defaults>` | Override search parameters (for SPRT/SPSA tuning) |
 
 **Vesper 1.2.0** ships with `v3` SPSA-tuned defaults plus SPRT-verified `skip_quiets_lmp=1` (+11.5 Elo), `lin_cap_see=1` (+7.2 Elo), and `endgame_scale=1` (+3.6 Elo) baked directly into `SearchParams::default()`, along with specialized NEON / AVX-512BW / AVX2 Finny & multi-ply SCReLU kernels (**2.58M 1T NPS** on Apple M6), full `UCI_Chess960`, calibrated `UCI_ShowWDL`, native Polyglot opening books, `MultiPV` (`1..64`), `Ponder`, `go searchmoves` / `go mate`, Lemire exact-MB TT (`16 GB` max), and the zero-dependency offline **Vesper Studio** web GUI (`tools/vesper_studio.py`).
@@ -144,9 +148,8 @@ cargo test --release
 ---
 
 ## Roadmap
-- Deep-head NNUE architecture exploration (`1024 → 16 → 32 → 1`).
-- Further `v4` net scaling & search tuning for CCRL Blitz / 40/15.
-- Syzygy endgame tablebase support.
+- Deep-head NNUE architecture exploration (`(768×10hm → 768/1024)×2 → 16 → 32 → 1`).
+- Further `v5` net scaling & search tuning for CCRL Blitz / 40/15.
 
 ---
 

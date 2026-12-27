@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 pub const MAX_PLY: usize = 128;
 pub const MATE: i32 = 30_000;
 pub const MATE_IN_MAX: i32 = MATE - 1000;
+pub const TB_WIN: i32 = MATE_IN_MAX - 1000;
+pub const TB_WIN_IN_MAX: i32 = TB_WIN - 1000;
 pub const INF: i32 = 32_000;
 
 const HIST_MAX: i32 = 16_384;
@@ -547,10 +549,10 @@ const WDL_BS: [f64; 4] = [67.5300, -115.9788, 63.5867, 34.4847];
 ///   `D(v, m) = 1000 - W - L`
 /// so `W == L` at `v = 0` and draw mass narrows cleanly as material drops.
 pub fn wdl_from_score(score: i32, material: i32) -> (i32, i32, i32) {
-    if score >= MATE_IN_MAX {
+    if score >= TB_WIN_IN_MAX {
         return (1000, 0, 0);
     }
-    if score <= -MATE_IN_MAX {
+    if score <= -TB_WIN_IN_MAX {
         return (0, 0, 1000);
     }
     let m = (material.clamp(17, 78) as f64) / 58.0;
@@ -1100,6 +1102,7 @@ impl Searcher {
     fn reset(&mut self, limits: &Limits, pos: &Position) {
         self.nodes = 0;
         self.seldepth = 0;
+        crate::syzygy::reset_hits();
         self.start = Instant::now();
         self.stopped = false;
         self.null_ply = 0;
@@ -1542,7 +1545,7 @@ impl Searcher {
         let ncw = self.nonpawn_corr[c][0][(pos.nonpawn_key[0] as usize) & CORR_MASK] as i32;
         let ncb = self.nonpawn_corr[c][1][(pos.nonpawn_key[1] as usize) & CORR_MASK] as i32;
         let corr = (pc * 100 + (ncw + ncb) * 75) / (256 * 100);
-        (raw + corr * self.params.corr_scale / 100).clamp(-MATE_IN_MAX + 1, MATE_IN_MAX - 1)
+        (raw + corr * self.params.corr_scale / 100).clamp(-TB_WIN_IN_MAX + 1, TB_WIN_IN_MAX - 1)
     }
 
     #[inline]
@@ -1572,7 +1575,7 @@ impl Searcher {
             0
         };
         let corr = (pc * 100 + (ncw + ncb) * 75 + cc1 * 50 + cc2 * 40) / (256 * 100);
-        (raw + corr * self.params.corr_scale / 100).clamp(-MATE_IN_MAX + 1, MATE_IN_MAX - 1)
+        (raw + corr * self.params.corr_scale / 100).clamp(-TB_WIN_IN_MAX + 1, TB_WIN_IN_MAX - 1)
     }
 
     // ---------------------------------------------------------------- quiescence
@@ -1597,9 +1600,9 @@ impl Searcher {
         if !in_check {
             if let Some(e) = tt_entry {
                 let mut score = e.score as i32;
-                if score >= MATE_IN_MAX {
+                if score >= TB_WIN_IN_MAX {
                     score -= ply as i32;
-                } else if score <= -MATE_IN_MAX {
+                } else if score <= -TB_WIN_IN_MAX {
                     score += ply as i32;
                 }
                 let cut = match e.bound {
@@ -1853,9 +1856,9 @@ impl Searcher {
             } else {
                 BOUND_UPPER
             };
-            let stored = if best >= MATE_IN_MAX {
+            let stored = if best >= TB_WIN_IN_MAX {
                 best + ply as i32
-            } else if best <= -MATE_IN_MAX {
+            } else if best <= -TB_WIN_IN_MAX {
                 best - ply as i32
             } else {
                 best
@@ -2157,9 +2160,9 @@ impl Searcher {
             if let Some(e) = tt_entry {
                 if e.depth as i32 >= depth {
                     let mut score = e.score as i32;
-                    if score >= MATE_IN_MAX {
+                    if score >= TB_WIN_IN_MAX {
                         score -= ply as i32;
-                    } else if score <= -MATE_IN_MAX {
+                    } else if score <= -TB_WIN_IN_MAX {
                         score += ply as i32;
                     }
                     let cut = match e.bound {
@@ -2180,6 +2183,57 @@ impl Searcher {
                             self.update_quiet_stats(pos, tt_move, &[], ply, depth, all_threats);
                         }
                         return score;
+                    }
+                }
+            }
+        }
+
+        // Syzygy in-search WDL tablebase probe (0% middlegame overhead: single
+        // atomic check skipped immediately when no TBs are loaded or pieces > max).
+        let mut tb_min_value = -INF;
+        let mut tb_max_value = INF;
+        let tb_max = crate::syzygy::max_pieces();
+        if tb_max > 0 && !root && excluded == Move::NULL && pos.castling == 0 && pos.halfmove == 0 {
+            let pieces = pos.occ[2].count_ones();
+            if pieces <= tb_max.min(crate::syzygy::probe_limit())
+                && (depth >= crate::syzygy::probe_depth() || pieces < tb_max)
+            {
+                if let Some(wdl) = crate::syzygy::probe_wdl(pos) {
+                    let (tb_score, tb_bound) = match wdl {
+                        crate::syzygy::TbWdl::Win => (TB_WIN - ply as i32, BOUND_LOWER),
+                        crate::syzygy::TbWdl::Loss => (-TB_WIN + ply as i32, BOUND_UPPER),
+                        crate::syzygy::TbWdl::Draw => (0, BOUND_EXACT),
+                    };
+                    if tb_bound == BOUND_EXACT
+                        || (tb_bound == BOUND_LOWER && tb_score >= beta)
+                        || (tb_bound == BOUND_UPPER && tb_score <= alpha)
+                    {
+                        let stored_tb = if tb_score >= TB_WIN_IN_MAX {
+                            tb_score + ply as i32
+                        } else if tb_score <= -TB_WIN_IN_MAX {
+                            tb_score - ply as i32
+                        } else {
+                            tb_score
+                        };
+                        self.tt.store(
+                            key,
+                            Move::NULL,
+                            stored_tb,
+                            EVAL_NONE as i32,
+                            (depth + 6).min(100),
+                            tb_bound,
+                            tt_pv,
+                        );
+                        return tb_score;
+                    }
+                    if pv_node {
+                        if tb_bound == BOUND_LOWER {
+                            tb_min_value = tb_score;
+                            alpha = alpha.max(tb_score);
+                        } else {
+                            tb_max_value = tb_score;
+                            beta = beta.min(tb_score);
+                        }
                     }
                 }
             }
@@ -2303,7 +2357,7 @@ impl Searcher {
 
         // Reverse futility pruning (static null move pruning)
         let p = self.params;
-        if !pv_node && !in_check && depth <= 7 && beta.abs() < MATE_IN_MAX {
+        if !pv_node && !in_check && depth <= 7 && beta.abs() < TB_WIN_IN_MAX {
             let margin = p.rfp_mult * depth - p.rfp_improving * (improving as i32);
             if static_eval - margin >= beta {
                 return if p.rfp_avg != 0 {
@@ -2315,7 +2369,7 @@ impl Searcher {
         }
 
         // Razoring
-        if !pv_node && !in_check && depth <= 2 && alpha.abs() < MATE_IN_MAX {
+        if !pv_node && !in_check && depth <= 2 && alpha.abs() < TB_WIN_IN_MAX {
             let margin = p.razor_mult * depth;
             if static_eval + margin < alpha {
                 let q = self.qsearch(pos, alpha, alpha + 1, ply, false);
@@ -2329,7 +2383,7 @@ impl Searcher {
         }
 
         // ProbCut: depth >= 5, non-PV, not in check (outlined to keep `negamax` stack tiny).
-        if !pv_node && !in_check && depth >= 5 && beta.abs() < MATE_IN_MAX {
+        if !pv_node && !in_check && depth >= 5 && beta.abs() < TB_WIN_IN_MAX {
             if let Some(v) = self.try_probcut(
                 pos,
                 beta,
@@ -2353,7 +2407,7 @@ impl Searcher {
         if !pv_node
             && !in_check
             && depth >= 3
-            && beta.abs() < MATE_IN_MAX
+            && beta.abs() < TB_WIN_IN_MAX
             && excluded == Move::NULL
             && static_eval >= beta
             && pos.has_non_pawn_material(pos.stm)
@@ -2376,7 +2430,7 @@ impl Searcher {
                 return 0;
             }
             if score >= beta {
-                return if score >= MATE_IN_MAX { beta } else { score };
+                return if score >= TB_WIN_IN_MAX { beta } else { score };
             }
         }
 
@@ -2689,16 +2743,23 @@ impl Searcher {
             };
         }
 
-        let bound = if best >= beta {
+        let tb_clamped_low = best < tb_min_value;
+        let tb_clamped_high = best > tb_max_value;
+        best = best.clamp(tb_min_value, tb_max_value);
+        let bound = if tb_clamped_low {
+            BOUND_LOWER
+        } else if tb_clamped_high {
+            BOUND_UPPER
+        } else if best >= beta {
             BOUND_LOWER
         } else if best > orig_alpha {
             BOUND_EXACT
         } else {
             BOUND_UPPER
         };
-        let stored_score = if best >= MATE_IN_MAX {
+        let stored_score = if best >= TB_WIN_IN_MAX {
             best + ply as i32
-        } else if best <= -MATE_IN_MAX {
+        } else if best <= -TB_WIN_IN_MAX {
             best - ply as i32
         } else {
             best
@@ -2728,7 +2789,7 @@ impl Searcher {
             && excluded == Move::NULL
             && quiet_best
             && corr_bound_ok
-            && best.abs() < MATE_IN_MAX
+            && best.abs() < TB_WIN_IN_MAX
         {
             let diff = (best - corrected_eval).clamp(-256, 256);
             let w = (depth + 1).clamp(1, 16);
@@ -2861,10 +2922,16 @@ impl Searcher {
             Some(idx) => format!(" multipv {}", idx),
             None => String::new(),
         };
+        let tb_hits = crate::syzygy::hits();
+        let tb_str = if tb_hits > 0 {
+            format!(" tbhits {}", tb_hits)
+        } else {
+            String::new()
+        };
         if SHOW_WDL.load(Ordering::Relaxed) {
             let (w, d, l) = wdl_from_score(score, pos.wdl_material());
             println!(
-                "info depth {} seldepth {}{} score {} wdl {} {} {} nodes {} nps {} hashfull {} time {} pv {}",
+                "info depth {} seldepth {}{} score {} wdl {} {} {} nodes {} nps {} hashfull {}{} time {} pv {}",
                 depth,
                 seldepth,
                 mpv_prefix,
@@ -2875,12 +2942,13 @@ impl Searcher {
                 total_nodes,
                 nps,
                 self.tt.hashfull(),
+                tb_str,
                 ms,
                 pv_str.join(" ")
             );
         } else {
             println!(
-                "info depth {} seldepth {}{} score {} nodes {} nps {} hashfull {} time {} pv {}",
+                "info depth {} seldepth {}{} score {} nodes {} nps {} hashfull {}{} time {} pv {}",
                 depth,
                 seldepth,
                 mpv_prefix,
@@ -2888,6 +2956,7 @@ impl Searcher {
                 total_nodes,
                 nps,
                 self.tt.hashfull(),
+                tb_str,
                 ms,
                 pv_str.join(" ")
             );
@@ -2929,6 +2998,53 @@ impl Searcher {
         set_high_qos();
         STOP_REQUESTED.store(false, Ordering::Relaxed);
         self.reset(&limits, pos);
+
+        // Syzygy root DTZ / WDL probing: instant optimal conversion in endgames
+        // when MultiPV == 1 and not restricted by searchmoves/mate/ponder.
+        let tb_max = crate::syzygy::max_pieces();
+        if tb_max > 0
+            && self.multi_pv <= 1
+            && self.root_searchmoves.is_empty()
+            && !limits.ponder
+            && limits.mate.is_none()
+            && pos.castling == 0
+            && pos.occ[2].count_ones() <= tb_max.min(crate::syzygy::probe_limit())
+        {
+            if let Some(rp) = crate::syzygy::probe_root(pos) {
+                let tb_score = match rp.wdl {
+                    crate::syzygy::TbWdl::Win => TB_WIN - 1,
+                    crate::syzygy::TbWdl::Loss => -TB_WIN + 1,
+                    crate::syzygy::TbWdl::Draw => 0,
+                };
+                self.best_move = rp.best_move;
+                self.best_score = tb_score;
+                self.best_pv = vec![rp.best_move];
+                self.finished_depth = 1;
+                self.print_info(pos, 1, 1, tb_score, 1, &[rp.best_move], None);
+                return (rp.best_move, tb_score);
+            }
+            // Fallback when only WDL tables (no DTZ) exist: filter root moves
+            // to WDL-preserving moves so search converts without blundering.
+            let ic = pos.in_check(pos.stm);
+            let pinned = pos.blockers_for_king(pos.stm) & pos.occ[pos.stm.idx()];
+            let mut ml = MoveList::new();
+            if ic {
+                pos.generate_evasions(&mut ml);
+            } else {
+                pos.generate_pseudo(&mut ml);
+            }
+            let mut legal_root = Vec::with_capacity(ml.len);
+            for i in 0..ml.len {
+                let m = ml.get(i);
+                if pos.is_legal_fast(m, pinned, ic) {
+                    legal_root.push(m);
+                }
+            }
+            if let Some(filtered) = crate::syzygy::filter_root_wdl(pos, &legal_root) {
+                self.root_searchmoves = filtered;
+            }
+        }
+
         let max_depth = limits.depth.unwrap_or(MAX_PLY as u32).min(MAX_PLY as u32 - 8);
         let threads = self.threads.clamp(1, 64);
 

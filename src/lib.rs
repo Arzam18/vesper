@@ -13,6 +13,7 @@ pub mod policy;
 pub mod position;
 pub mod screlu;
 pub mod search;
+pub mod syzygy;
 pub mod tt;
 pub mod tune;
 pub mod types;

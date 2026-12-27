@@ -482,6 +482,10 @@ pub fn run() {
                 println!("option name ScreluScale type spin default 160 min 100 max 600");
                 println!("option name UCI_Chess960 type check default false");
                 println!("option name UCI_ShowWDL type check default false");
+                println!("option name SyzygyPath type string default <empty>");
+                println!("option name SyzygyProbeDepth type spin default 1 min 1 max 100");
+                println!("option name SyzygyProbeLimit type spin default 7 min 0 max 7");
+                println!("option name Syzygy50MoveRule type check default true");
                 println!("option name SearchParams type string default <defaults>");
                 #[cfg(any(feature = "embed-net", feature = "embed-screlu"))]
                 println!("option name EvalFile type string default <embedded>");
@@ -604,6 +608,27 @@ pub fn run() {
                         "uci_showwdl" => {
                             crate::search::SHOW_WDL
                                 .store(is_true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        "syzygypath" => match crate::syzygy::load_paths(&val) {
+                            Ok((0, 0)) => println!("info string syzygy unloaded"),
+                            Ok((files, max_p)) => println!(
+                                "info string syzygy loaded {} tablebase files (max {} pieces)",
+                                files, max_p
+                            ),
+                            Err(e) => eprintln!("info string {e}"),
+                        },
+                        "syzygyprobedepth" => {
+                            if let Ok(v) = val.parse::<i32>() {
+                                crate::syzygy::set_probe_depth(v);
+                            }
+                        }
+                        "syzygyprobelimit" => {
+                            if let Ok(v) = val.parse::<u32>() {
+                                crate::syzygy::set_probe_limit(v);
+                            }
+                        }
+                        "syzygy50moverule" => {
+                            crate::syzygy::set_rule50(is_true);
                         }
                         "searchparams" => {
                             let joined = val.replace(' ', ",");
