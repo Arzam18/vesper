@@ -8,7 +8,7 @@
 
 - **Authors:** lusolitaire-dot & Antigravity
 - **License:** GPL-3.0-only
-- **Latest Release:** **Vesper 1.2.0** — self-contained PGO builds for **Windows (AVX-512/AVX2/POPCNT)**, **Linux (AVX-512/AVX2)**, and **macOS ARM64** with embedded `vesper-v3-1536x10hm.bin` (22.6 MB original net, **+34.3 Elo** over `v1.1` via timed SPRT, **40.2% / −69 Elo** vs official Stockfish 15 over 300 games) + optional `v4-2048x10hm` (`HL = 2048`, 30.1 MB) analysis net!
+- **Latest Release:** **Vesper 1.2.1** — self-contained PGO builds for **Windows (AVX-512/AVX2/POPCNT)**, **Linux (x86-64 AVX-512/AVX2 + ARM64)**, and **macOS ARM64** with embedded `vesper-v3-1536x10hm.bin` (22.6 MB original net, **+34.3 Elo** over `v1.1` via timed SPRT, **40.2% / −69 Elo** vs official Stockfish 15 over 300 games), pure-Rust **Syzygy Endgame Tablebases** (`WDL` + `DTZ`), and Stockfish-grade **`tm_v3` clock management** (`+6.5 Elo` in real `4+0.04` blitz)!
 
 ---
 
