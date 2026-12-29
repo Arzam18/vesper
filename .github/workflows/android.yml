@@ -1,0 +1,235 @@
+name: Vesper Android ARM64 NEON
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vesper-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-arm64-tests:
+    name: Native ARM64 NEON tests and NNUE benchmark
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download the official Vesper SCReLU network
+        shell: bash
+        run: |
+          set -euo pipefail
+          NET_URL="https://github.com/lusolitaire-dot/vesper/releases/download/v1.1.0/vesper-v3-1536x10hm.bin"
+          curl --fail --location --retry 3 --retry-delay 2 "$NET_URL" -o net.bin
+          NET_SIZE="$(stat -c '%s' net.bin)"
+          if [ "$NET_SIZE" -lt 20000000 ]; then
+            echo "Downloaded SCReLU network is unexpectedly small: ${NET_SIZE} bytes" >&2
+            exit 1
+          fi
+          sha256sum net.bin
+
+      - name: Run native ARM64 regression tests
+        env:
+          RUSTFLAGS: -C target-feature=+neon
+        run: cargo test --locked --release
+
+      - name: Build and bench the embedded-network ARM64 engine
+        shell: bash
+        env:
+          RUSTFLAGS: -C target-feature=+neon
+          VESPER_NET: ${{ github.workspace }}/net.bin
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --features embed-screlu
+          ./target/release/vesper bench
+
+      - name: UCI smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import subprocess
+
+          proc = subprocess.Popen(
+              ["./target/release/vesper"],
+              stdin=subprocess.PIPE,
+              stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE,
+              text=True,
+              bufsize=1,
+          )
+
+          def send(command):
+              proc.stdin.write(command + "\n")
+              proc.stdin.flush()
+
+          def expect(prefix, description):
+              while True:
+                  line = proc.stdout.readline()
+                  if not line:
+                      raise RuntimeError(f"engine exited before {description}: {proc.stderr.read()}")
+                  if line.startswith(prefix):
+                      return line.rstrip()
+
+          send("uci")
+          expect("uciok", "uciok")
+          send("isready")
+          expect("readyok", "readyok")
+          send("position startpos")
+          send("go depth 5")
+          bestmove = expect("bestmove ", "bestmove")
+          if bestmove == "bestmove (none)":
+              raise RuntimeError("engine returned no move from start position")
+          send("quit")
+          proc.wait(timeout=10)
+          if proc.returncode != 0:
+              raise RuntimeError(f"engine exited with status {proc.returncode}")
+          print("UCI smoke test passed:", bestmove)
+          PY
+
+  android-arm64:
+    name: Android Bionic ARM64 NEON API 24 build
+    needs: native-arm64-tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust and Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+          components: llvm-tools-preview
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Android NDK r27c
+        uses: android-actions/setup-android@v3
+        with:
+          packages: ndk;27.2.12479018
+
+      - name: Configure Android API 24 linker
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK_ROOT" ]; then
+            echo "Android SDK root was not configured" >&2
+            exit 1
+          fi
+          NDK_ROOT="$SDK_ROOT/ndk/27.2.12479018"
+          TOOLCHAIN="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
+          test -x "$LINKER"
+          test -x "$TOOLCHAIN/llvm-readelf"
+          test -x "$TOOLCHAIN/llvm-objdump"
+          {
+            echo "ANDROID_NDK_HOME=$NDK_ROOT"
+            echo "ANDROID_TOOLCHAIN_BIN=$TOOLCHAIN"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$LINKER"
+            echo "RUSTFLAGS=-C target-feature=+neon -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
+            echo "$TOOLCHAIN"
+          } >> "$GITHUB_ENV"
+
+      - name: Download and validate the official Vesper SCReLU network
+        shell: bash
+        run: |
+          set -euo pipefail
+          NET_URL="https://github.com/lusolitaire-dot/vesper/releases/download/v1.1.0/vesper-v3-1536x10hm.bin"
+          curl --fail --location --retry 3 --retry-delay 2 "$NET_URL" -o net.bin
+          NET_SIZE="$(stat -c '%s' net.bin)"
+          if [ "$NET_SIZE" -lt 20000000 ]; then
+            echo "Downloaded SCReLU network is unexpectedly small: ${NET_SIZE} bytes" >&2
+            exit 1
+          fi
+          sha256sum net.bin
+
+      - name: Build self-contained Android ARM64 NEON binary
+        shell: bash
+        env:
+          VESPER_NET: ${{ github.workspace }}/net.bin
+        run: |
+          set -euo pipefail
+          cargo build --locked --release \
+            --target aarch64-linux-android \
+            --features embed-screlu
+
+      - name: Verify Android ELF, Bionic interpreter, 16 KiB segments, and NEON code
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/aarch64-linux-android/release/vesper"
+          READelf="$ANDROID_TOOLCHAIN_BIN/llvm-readelf"
+          OBJDUMP="$ANDROID_TOOLCHAIN_BIN/llvm-objdump"
+          test -s "$BIN"
+
+          "$READelf" -h "$BIN" | tee "$RUNNER_TEMP/vesper-elf-header.txt"
+          grep -q 'Machine:.*AArch64' "$RUNNER_TEMP/vesper-elf-header.txt"
+          grep -Eq 'Type:.*DYN' "$RUNNER_TEMP/vesper-elf-header.txt"
+
+          "$READelf" -lW "$BIN" | tee "$RUNNER_TEMP/vesper-program-headers.txt"
+          grep -Fq '/system/bin/linker64' "$RUNNER_TEMP/vesper-program-headers.txt"
+          python3 - "$RUNNER_TEMP/vesper-program-headers.txt" <<'PY'
+          import sys
+          loads = []
+          for line in open(sys.argv[1], encoding="utf-8"):
+              fields = line.split()
+              if fields and fields[0] == "LOAD":
+                  loads.append(int(fields[-1], 0))
+          if not loads:
+              raise SystemExit("ELF has no PT_LOAD segments")
+          bad = [value for value in loads if value < 16384]
+          if bad:
+              raise SystemExit(f"PT_LOAD alignment below 16 KiB: {bad}")
+          print("PT_LOAD alignments:", ", ".join(hex(value) for value in loads))
+          PY
+
+          "$OBJDUMP" -d "$BIN" > "$RUNNER_TEMP/vesper-disassembly.txt"
+          if ! grep -Eiq '\b(ld1|st1|smlal|smull|smax|smin|sqxtn|sqxtun|ushll|uaddlp|sadalp|tbl)\b.*v[0-9]+' "$RUNNER_TEMP/vesper-disassembly.txt"; then
+            echo "No expected AArch64 NEON vector instructions found in the Android binary" >&2
+            exit 1
+          fi
+          echo "Android ARM64 NEON ELF verification passed."
+
+      - name: Package standalone Android UCI executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          install -m 755 target/aarch64-linux-android/release/vesper dist/vesper-android-arm64-neon-api24
+          cat > dist/README.txt <<'EOF'
+          Vesper Android ARM64 NEON executable
+
+          Target: AArch64 Android Bionic, API 24
+          SIMD: ARMv8-A NEON baseline; DotProd is not enabled
+          Network: Vesper v3-1536x10hm SCReLU network embedded
+          Runtime: standalone UCI executable; no external EvalFile required
+
+          This binary is built for 64-bit ARM Android devices. It is not an APK.
+          EOF
+          sha256sum dist/vesper-android-arm64-neon-api24 > dist/SHA256SUMS.txt
+
+      - name: Upload Android ARM64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vesper-android-arm64-neon-api24
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
